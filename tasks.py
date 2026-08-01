@@ -1,4 +1,4 @@
-﻿"""
+"""
 任务管理与后台视频处理逻辑
 """
 import os
@@ -6,16 +6,29 @@ import glob
 import asyncio
 import subprocess
 
+from dotenv import load_dotenv
 from faster_whisper import WhisperModel
 from deep_translator import GoogleTranslator
 import edge_tts
 from pydub import AudioSegment
+
+# 加载 .env 配置
+load_dotenv()
 
 # 全局任务字典
 tasks = {}
 
 DOWNLOADS_DIR = "downloads"
 OUTPUTS_DIR = "outputs"
+
+# 从环境变量读取配置
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "auto")
+TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "google")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
+TTS_VOICE = os.getenv("TTS_VOICE", "zh-CN-XiaoxiaoNeural")
 
 
 def update_task(task_id: str, status: str = None, progress: int = None,
@@ -95,19 +108,24 @@ def transcribe_audio(task_id: str, audio_path: str) -> list:
     """使用 faster-whisper 进行语音识别"""
     update_task(task_id, status="transcribing", progress=30)
 
-    try:
-        import torch
-        if torch.cuda.is_available():
-            device = "cuda"
-            compute_type = "float16"
-        else:
-            device = "cpu"
-            compute_type = "int8"
-    except ImportError:
-        device = "cpu"
-        compute_type = "int8"
+    # 根据 .env 配置决定设备和计算类型
+    device = WHISPER_DEVICE
+    compute_type = WHISPER_COMPUTE_TYPE
 
-    model = WhisperModel("large-v3", device=device, compute_type=compute_type)
+    if device == "auto" or compute_type == "auto":
+        try:
+            import torch
+            if torch.cuda.is_available():
+                device = "cuda" if device == "auto" else device
+                compute_type = "float16" if compute_type == "auto" else compute_type
+            else:
+                device = "cpu" if device == "auto" else device
+                compute_type = "int8" if compute_type == "auto" else compute_type
+        except ImportError:
+            device = "cpu" if device == "auto" else device
+            compute_type = "int8" if compute_type == "auto" else compute_type
+
+    model = WhisperModel(WHISPER_MODEL, device=device, compute_type=compute_type)
     segments_iter, info = model.transcribe(audio_path, beam_size=5)
 
     segments = []
@@ -123,16 +141,19 @@ def transcribe_audio(task_id: str, audio_path: str) -> list:
 
 
 def translate_segments(task_id: str, segments: list) -> list:
-    """使用 Google 翻译将文本翻译为中文"""
+    """将文本翻译为中文，支持 google / openai 两种翻译方式"""
     update_task(task_id, status="translating", progress=55)
 
-    translator = GoogleTranslator(source="auto", target="zh-CN")
     translated = []
     total = len(segments)
 
     for i, seg in enumerate(segments):
         try:
-            zh_text = translator.translate(seg["text"])
+            if TRANSLATE_PROVIDER == "openai" and OPENAI_API_KEY:
+                zh_text = _translate_openai(seg["text"])
+            else:
+                translator = GoogleTranslator(source="auto", target="zh-CN")
+                zh_text = translator.translate(seg["text"])
         except Exception:
             zh_text = seg["text"]
         translated.append({
@@ -144,6 +165,20 @@ def translate_segments(task_id: str, segments: list) -> list:
         update_task(task_id, progress=progress)
 
     return translated
+
+
+def _translate_openai(text: str) -> str:
+    """使用 OpenAI API 翻译"""
+    from openai import OpenAI
+    client = OpenAI(api_key=OPENAI_API_KEY)
+    resp = client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": "将以下内容翻译为简体中文，只输出翻译结果。"},
+            {"role": "user", "content": text},
+        ],
+    )
+    return resp.choices[0].message.content.strip()
 
 
 def format_srt_time(seconds: float) -> str:
@@ -171,8 +206,8 @@ def create_srt(task_id: str, segments: list) -> str:
 
 
 async def synthesize_speech(text: str, output_path: str):
-    """使用 edge-tts 合成中文语音（Xiaoxiao 女声）"""
-    communicate = edge_tts.Communicate(text, voice="zh-CN-XiaoxiaoNeural")
+    """使用 edge-tts 合成中文语音"""
+    communicate = edge_tts.Communicate(text, voice=TTS_VOICE)
     await communicate.save(output_path)
 
 

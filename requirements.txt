@@ -6,3 +6,4 @@ edge-tts
 deep-translator
 pydub
 torch
+python-dotenv

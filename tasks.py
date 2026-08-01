@@ -6,29 +6,18 @@ import glob
 import asyncio
 import subprocess
 
-from dotenv import load_dotenv
 from faster_whisper import WhisperModel
 from deep_translator import GoogleTranslator
 import edge_tts
 from pydub import AudioSegment
 
-# 加载 .env 配置
-load_dotenv()
+from config import cfg
 
 # 全局任务字典
 tasks = {}
 
 DOWNLOADS_DIR = "downloads"
 OUTPUTS_DIR = "outputs"
-
-# 从环境变量读取配置
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
-WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "auto")
-TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "google")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
-TTS_VOICE = os.getenv("TTS_VOICE", "zh-CN-XiaoxiaoNeural")
 
 
 def update_task(task_id: str, status: str = None, progress: int = None,
@@ -84,20 +73,35 @@ def download_video(task_id: str, url: str) -> str:
     return mp4_path
 
 
+def use_uploaded_file(task_id: str, upload_path: str) -> str:
+    """处理上传的本地视频文件，统一转为 mp4"""
+    update_task(task_id, status="processing_upload", progress=10)
+
+    mp4_path = os.path.join(DOWNLOADS_DIR, f"{task_id}_orig.mp4")
+    if upload_path.endswith(".mp4"):
+        os.rename(upload_path, mp4_path)
+    else:
+        # 非 mp4 格式用 ffmpeg 转码
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", upload_path, "-c:v", "libx264",
+             "-c:a", "aac", mp4_path],
+            check=True, capture_output=True, text=True,
+        )
+        os.remove(upload_path)
+
+    update_task(task_id, progress=15)
+    return mp4_path
+
+
 def extract_audio(task_id: str, video_path: str) -> str:
-    """使用 ffmpeg 提取音频为 16kHz WAV（适合 Whisper 识别）"""
+    """使用 ffmpeg 提取音频为 16kHz WAV"""
     update_task(task_id, status="extracting_audio", progress=20)
 
     audio_path = os.path.join(DOWNLOADS_DIR, f"{task_id}_audio.wav")
-    # -vn: 不要视频流
-    # -acodec pcm_s16le: 16位PCM编码
-    # -ar 16000: 采样率16kHz（Whisper推荐）
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path, "-vn", "-acodec", "pcm_s16le",
          "-ar", "16000", audio_path],
-        check=True,
-        capture_output=True,
-        text=True,
+        check=True, capture_output=True, text=True,
     )
 
     update_task(task_id, progress=25)
@@ -108,9 +112,8 @@ def transcribe_audio(task_id: str, audio_path: str) -> list:
     """使用 faster-whisper 进行语音识别"""
     update_task(task_id, status="transcribing", progress=30)
 
-    # 根据 .env 配置决定设备和计算类型
-    device = WHISPER_DEVICE
-    compute_type = WHISPER_COMPUTE_TYPE
+    device = cfg.whisper.device
+    compute_type = cfg.whisper.compute_type
 
     if device == "auto" or compute_type == "auto":
         try:
@@ -125,8 +128,15 @@ def transcribe_audio(task_id: str, audio_path: str) -> list:
             device = "cpu" if device == "auto" else device
             compute_type = "int8" if compute_type == "auto" else compute_type
 
-    model = WhisperModel(WHISPER_MODEL, device=device, compute_type=compute_type)
-    segments_iter, info = model.transcribe(audio_path, beam_size=5)
+    model = WhisperModel(cfg.whisper.model, device=device, compute_type=compute_type)
+
+    transcribe_kwargs = {"beam_size": cfg.whisper.beam_size}
+    if cfg.whisper.language:
+        transcribe_kwargs["language"] = cfg.whisper.language
+    if cfg.whisper.vad_filter:
+        transcribe_kwargs["vad_filter"] = True
+
+    segments_iter, info = model.transcribe(audio_path, **transcribe_kwargs)
 
     segments = []
     for segment in segments_iter:
@@ -141,15 +151,18 @@ def transcribe_audio(task_id: str, audio_path: str) -> list:
 
 
 def translate_segments(task_id: str, segments: list) -> list:
-    """将文本翻译为中文，支持 google / openai 两种翻译方式"""
+    """将文本翻译为中文，根据配置选择翻译引擎"""
     update_task(task_id, status="translating", progress=55)
 
     translated = []
     total = len(segments)
+    provider = cfg.translate.provider
 
     for i, seg in enumerate(segments):
         try:
-            if TRANSLATE_PROVIDER == "openai" and OPENAI_API_KEY:
+            if provider == "dashscope":
+                zh_text = _translate_dashscope(seg["text"])
+            elif provider == "openai":
                 zh_text = _translate_openai(seg["text"])
             else:
                 translator = GoogleTranslator(source="auto", target="zh-CN")
@@ -167,14 +180,38 @@ def translate_segments(task_id: str, segments: list) -> list:
     return translated
 
 
-def _translate_openai(text: str) -> str:
-    """使用 OpenAI API 翻译"""
+def _translate_dashscope(text: str) -> str:
+    """使用阿里 DashScope (通义千问) 翻译，兼容 OpenAI SDK"""
     from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
+    client = OpenAI(
+        api_key=cfg.translate.dashscope_api_key,
+        base_url=cfg.translate.dashscope_base_url,
+    )
     resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
+        model=cfg.translate.dashscope_model,
+        temperature=cfg.translate.temperature,
+        max_tokens=cfg.translate.max_tokens,
         messages=[
-            {"role": "system", "content": "将以下内容翻译为简体中文，只输出翻译结果。"},
+            {"role": "system", "content": "将以下内容翻译为简体中文，只输出翻译结果，不要解释。"},
+            {"role": "user", "content": text},
+        ],
+    )
+    return resp.choices[0].message.content.strip()
+
+
+def _translate_openai(text: str) -> str:
+    """使用 OpenAI 兼容接口翻译"""
+    from openai import OpenAI
+    client = OpenAI(
+        api_key=cfg.translate.openai_api_key,
+        base_url=cfg.translate.openai_base_url,
+    )
+    resp = client.chat.completions.create(
+        model=cfg.translate.openai_model,
+        temperature=cfg.translate.temperature,
+        max_tokens=cfg.translate.max_tokens,
+        messages=[
+            {"role": "system", "content": "将以下内容翻译为简体中文，只输出翻译结果，不要解释。"},
             {"role": "user", "content": text},
         ],
     )
@@ -207,7 +244,13 @@ def create_srt(task_id: str, segments: list) -> str:
 
 async def synthesize_speech(text: str, output_path: str):
     """使用 edge-tts 合成中文语音"""
-    communicate = edge_tts.Communicate(text, voice=TTS_VOICE)
+    communicate = edge_tts.Communicate(
+        text,
+        voice=cfg.tts.voice,
+        rate=cfg.tts.rate,
+        volume=cfg.tts.volume,
+        pitch=cfg.tts.pitch,
+    )
     await communicate.save(output_path)
 
 
@@ -254,17 +297,11 @@ def replace_audio(task_id: str, video_path: str, dub_path: str) -> str:
     update_task(task_id, status="replacing_audio", progress=75)
 
     new_video_path = os.path.join(DOWNLOADS_DIR, f"{task_id}_newaudio.mp4")
-    # -c:v copy: 视频流直接复制不重新编码
-    # -map 0:v:0: 取第一个输入的视频流
-    # -map 1:a:0: 取第二个输入的音频流
-    # -shortest: 以最短的流为准截断
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path, "-i", dub_path,
          "-c:v", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest",
          new_video_path],
-        check=True,
-        capture_output=True,
-        text=True,
+        check=True, capture_output=True, text=True,
     )
 
     update_task(task_id, progress=80)
@@ -277,32 +314,31 @@ def burn_subtitles(task_id: str, video_path: str, srt_path: str) -> str:
 
     output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.mp4")
 
-    # 将路径中的反斜杠替换为正斜杠（ffmpeg subtitles 滤镜要求）
     srt_escaped = srt_path.replace("\\", "/").replace(":", "\\:")
 
-    # subtitles 滤镜: force_style 设置字体、字号、颜色
+    sc = cfg.subtitle
     vf_filter = (
         f"subtitles={srt_escaped}:"
-        f"force_style='FontName=Microsoft YaHei,FontSize=24,"
-        f"PrimaryColour=&H00FFFFFF&'"
+        f"force_style='FontName={sc.font_name},FontSize={sc.font_size},"
+        f"PrimaryColour={sc.primary_colour},OutlineColour={sc.outline_colour},"
+        f"Outline={sc.outline},MarginV={sc.margin_v}'"
     )
 
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path, "-vf", vf_filter,
          "-c:a", "copy", output_path],
-        check=True,
-        capture_output=True,
-        text=True,
+        check=True, capture_output=True, text=True,
     )
 
     update_task(task_id, progress=95)
     return output_path
 
 
-def process_video(task_id: str, url: str, mode: str):
+def process_video(task_id: str, url: str = None, mode: str = "subtitle",
+                  upload_path: str = None):
     """
     视频处理主流程：
-    1. 下载视频
+    1. 获取视频（URL下载 或 本地上传）
     2. 提取音频
     3. 语音识别 (Whisper)
     4. 翻译为中文
@@ -311,18 +347,33 @@ def process_video(task_id: str, url: str, mode: str):
     7. 烧录字幕到视频
     """
     try:
-        video_path = download_video(task_id, url)
+        # 步骤1: 获取视频
+        if upload_path:
+            video_path = use_uploaded_file(task_id, upload_path)
+        else:
+            video_path = download_video(task_id, url)
+
+        # 步骤2: 提取音频
         audio_path = extract_audio(task_id, video_path)
+
+        # 步骤3: 语音识别
         segments = transcribe_audio(task_id, audio_path)
+
+        # 步骤4: 翻译为中文
         translated_segments = translate_segments(task_id, segments)
 
+        # 步骤5: 配音模式
         if mode == "dub":
             dub_path = generate_dub_audio(task_id, translated_segments, video_path)
             video_path = replace_audio(task_id, video_path, dub_path)
 
+        # 步骤6: 创建 SRT 字幕文件
         srt_path = create_srt(task_id, translated_segments)
+
+        # 步骤7: 烧录字幕
         output_path = burn_subtitles(task_id, video_path, srt_path)
 
+        # 完成
         update_task(task_id, status="finished", progress=100,
                     result_file=f"/downloads/{task_id}.mp4")
 

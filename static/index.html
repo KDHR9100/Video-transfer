@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
@@ -8,19 +8,13 @@
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            background: #f5f7fa;
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
+            background: #f5f7fa; min-height: 100vh;
+            display: flex; align-items: center; justify-content: center;
         }
         .container {
-            background: #fff;
-            border-radius: 12px;
+            background: #fff; border-radius: 12px;
             box-shadow: 0 4px 24px rgba(0,0,0,0.08);
-            padding: 40px;
-            width: 100%;
-            max-width: 520px;
+            padding: 40px; width: 100%; max-width: 560px;
         }
         h1 { font-size: 1.5rem; margin-bottom: 24px; color: #1a1a2e; }
         label { display: block; font-size: 0.9rem; color: #555; margin-bottom: 6px; }
@@ -29,6 +23,21 @@
             border-radius: 8px; font-size: 1rem; margin-bottom: 16px; outline: none;
         }
         input:focus, select:focus { border-color: #4a6cf7; }
+        .tabs { display: flex; margin-bottom: 16px; border-radius: 8px; overflow: hidden; border: 1px solid #ddd; }
+        .tab {
+            flex: 1; padding: 10px; text-align: center; cursor: pointer;
+            font-size: 0.9rem; background: #f8f9fc; transition: all 0.2s;
+        }
+        .tab.active { background: #4a6cf7; color: #fff; }
+        .input-section { display: none; }
+        .input-section.active { display: block; }
+        .file-drop {
+            border: 2px dashed #ddd; border-radius: 8px; padding: 24px;
+            text-align: center; color: #888; margin-bottom: 16px; cursor: pointer;
+            transition: border-color 0.2s;
+        }
+        .file-drop:hover { border-color: #4a6cf7; }
+        .file-drop.has-file { border-color: #27ae60; color: #27ae60; }
         button {
             width: 100%; padding: 12px; background: #4a6cf7; color: #fff;
             border: none; border-radius: 8px; font-size: 1rem; cursor: pointer;
@@ -54,80 +63,166 @@
 <body>
     <div class="container">
         <h1>视频字幕/配音处理</h1>
-        <label for="urlInput">视频网址</label>
-        <input type="text" id="urlInput" placeholder="输入视频URL，如 YouTube/Bilibili 链接">
+
+        <!-- 输入方式切换 -->
+        <div class="tabs">
+            <div class="tab active" onclick="switchTab('url')">视频网址</div>
+            <div class="tab" onclick="switchTab('file')">上传文件</div>
+        </div>
+
+        <!-- URL 输入 -->
+        <div class="input-section active" id="urlSection">
+            <label for="urlInput">视频网址</label>
+            <input type="text" id="urlInput" placeholder="YouTube / Bilibili / 其他支持的平台链接">
+        </div>
+
+        <!-- 文件上传 -->
+        <div class="input-section" id="fileSection">
+            <div class="file-drop" id="fileDrop" onclick="document.getElementById('fileInput').click()">
+                点击选择或拖拽视频文件到此处
+            </div>
+            <input type="file" id="fileInput" accept="video/*" style="display:none" onchange="onFileSelect(this)">
+        </div>
+
         <label for="modeSelect">处理模式</label>
         <select id="modeSelect">
             <option value="subtitle">原声 + 中文字幕</option>
             <option value="dub">中文配音 + 中文字幕</option>
         </select>
+
         <button id="startBtn" onclick="startTask()">开始处理</button>
+
         <div class="status-area" id="statusArea">
             <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
             <div class="status-text" id="statusText">准备中...</div>
             <div id="downloadArea"></div>
         </div>
     </div>
+
     <script>
         let pollTimer = null;
+        let selectedFile = null;
+        let currentTab = 'url';
+
         const statusMap = {
             pending: "等待处理...", downloading: "正在下载视频...",
+            processing_upload: "正在处理上传文件...",
             extracting_audio: "正在提取音频...", transcribing: "正在语音识别...",
             translating: "正在翻译为中文...", synthesizing_speech: "正在合成中文语音...",
             replacing_audio: "正在替换音轨...", creating_srt: "正在生成字幕文件...",
             burning_subtitles: "正在烧录字幕...", finished: "处理完成！", error: "处理出错"
         };
-        async function startTask() {
-            const url = document.getElementById("urlInput").value.trim();
-            const mode = document.getElementById("modeSelect").value;
-            if (!url) { alert("请输入视频网址"); return; }
-            const btn = document.getElementById("startBtn");
-            btn.disabled = true; btn.textContent = "处理中...";
-            document.getElementById("statusArea").classList.add("visible");
-            document.getElementById("downloadArea").innerHTML = "";
-            updateProgress(0, "正在提交任务...");
-            try {
-                const resp = await fetch("/api/tasks", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ url, mode }),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || "创建任务失败");
-                pollTimer = setInterval(() => pollStatus(data.task_id), 3000);
-            } catch (err) {
-                updateProgress(0, err.message, true);
-                btn.disabled = false; btn.textContent = "开始处理";
+
+        function switchTab(tab) {
+            currentTab = tab;
+            document.querySelectorAll('.tab').forEach((el, i) => {
+                el.classList.toggle('active', (i === 0 && tab === 'url') || (i === 1 && tab === 'file'));
+            });
+            document.getElementById('urlSection').classList.toggle('active', tab === 'url');
+            document.getElementById('fileSection').classList.toggle('active', tab === 'file');
+        }
+
+        function onFileSelect(input) {
+            if (input.files.length > 0) {
+                selectedFile = input.files[0];
+                const drop = document.getElementById('fileDrop');
+                drop.textContent = selectedFile.name + ' (' + (selectedFile.size / 1024 / 1024).toFixed(1) + ' MB)';
+                drop.classList.add('has-file');
             }
         }
+
+        // 拖拽支持
+        const fileDrop = document.getElementById('fileDrop');
+        fileDrop.addEventListener('dragover', e => { e.preventDefault(); fileDrop.style.borderColor = '#4a6cf7'; });
+        fileDrop.addEventListener('dragleave', () => { fileDrop.style.borderColor = '#ddd'; });
+        fileDrop.addEventListener('drop', e => {
+            e.preventDefault();
+            fileDrop.style.borderColor = '#ddd';
+            if (e.dataTransfer.files.length > 0) {
+                selectedFile = e.dataTransfer.files[0];
+                fileDrop.textContent = selectedFile.name + ' (' + (selectedFile.size / 1024 / 1024).toFixed(1) + ' MB)';
+                fileDrop.classList.add('has-file');
+            }
+        });
+
+        async function startTask() {
+            const mode = document.getElementById('modeSelect').value;
+            const btn = document.getElementById('startBtn');
+
+            if (currentTab === 'url') {
+                const url = document.getElementById('urlInput').value.trim();
+                if (!url) { alert('请输入视频网址'); return; }
+                btn.disabled = true; btn.textContent = '处理中...';
+                showStatus();
+                updateProgress(0, '正在提交任务...');
+                try {
+                    const formData = new FormData();
+                    formData.append('url', url);
+                    formData.append('mode', mode);
+                    const resp = await fetch('/api/tasks', { method: 'POST', body: formData });
+                    const data = await resp.json();
+                    if (!resp.ok) throw new Error(data.detail || '创建任务失败');
+                    pollTimer = setInterval(() => pollStatus(data.task_id), 3000);
+                } catch (err) {
+                    updateProgress(0, err.message, true);
+                    resetButton();
+                }
+            } else {
+                if (!selectedFile) { alert('请选择视频文件'); return; }
+                btn.disabled = true; btn.textContent = '上传中...';
+                showStatus();
+                updateProgress(0, '正在上传文件...');
+                try {
+                    const formData = new FormData();
+                    formData.append('file', selectedFile);
+                    formData.append('mode', mode);
+                    const resp = await fetch('/api/tasks', { method: 'POST', body: formData });
+                    const data = await resp.json();
+                    if (!resp.ok) throw new Error(data.detail || '创建任务失败');
+                    btn.textContent = '处理中...';
+                    pollTimer = setInterval(() => pollStatus(data.task_id), 3000);
+                } catch (err) {
+                    updateProgress(0, err.message, true);
+                    resetButton();
+                }
+            }
+        }
+
         async function pollStatus(taskId) {
             try {
-                const resp = await fetch("/api/tasks/" + taskId);
+                const resp = await fetch('/api/tasks/' + taskId);
                 const data = await resp.json();
                 const statusText = statusMap[data.status] || data.status;
-                updateProgress(data.progress || 0, statusText, data.status === "error");
-                if (data.status === "error") {
+                updateProgress(data.progress || 0, statusText, data.status === 'error');
+                if (data.status === 'error') {
                     clearInterval(pollTimer);
-                    document.getElementById("statusText").innerHTML =
-                        '<span class="error-text">错误: ' + (data.error || "未知错误") + '</span>';
+                    document.getElementById('statusText').innerHTML =
+                        '<span class="error-text">错误: ' + (data.error || '未知错误') + '</span>';
                     resetButton();
-                } else if (data.status === "finished") {
+                } else if (data.status === 'finished') {
                     clearInterval(pollTimer);
-                    document.getElementById("downloadArea").innerHTML =
+                    document.getElementById('downloadArea').innerHTML =
                         '<a class="download-link" href="' + data.result_file + '" download>下载视频</a>';
                     resetButton();
                 }
-            } catch (err) { console.error("轮询失败:", err); }
+            } catch (err) { console.error('轮询失败:', err); }
         }
+
+        function showStatus() {
+            document.getElementById('statusArea').classList.add('visible');
+            document.getElementById('downloadArea').innerHTML = '';
+        }
+
         function updateProgress(percent, text, isError) {
-            document.getElementById("progressFill").style.width = percent + "%";
-            const el = document.getElementById("statusText");
+            document.getElementById('progressFill').style.width = percent + '%';
+            const el = document.getElementById('statusText');
             if (isError) { el.innerHTML = '<span class="error-text">' + text + '</span>'; }
-            else { el.textContent = text + " (" + percent + "%)"; }
+            else { el.textContent = text + ' (' + percent + '%)'; }
         }
+
         function resetButton() {
-            const btn = document.getElementById("startBtn");
-            btn.disabled = false; btn.textContent = "开始处理";
+            const btn = document.getElementById('startBtn');
+            btn.disabled = false; btn.textContent = '开始处理';
         }
     </script>
 </body>

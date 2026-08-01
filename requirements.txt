@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+faster-whisper
+yt-dlp
+edge-tts
+deep-translator
+pydub
+torch

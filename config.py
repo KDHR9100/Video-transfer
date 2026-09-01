@@ -39,6 +39,15 @@ class TranslateConfig:
 
 
 @dataclass
+class DownloadConfig:
+    """视频下载配置 (yt-dlp)"""
+    cookies_file: str = os.getenv("YTDLP_COOKIES_FILE", "")  # cookies.txt 路径，可降低 412 反爬拦截并解锁高清
+    proxy: str = os.getenv("YTDLP_PROXY", "")  # 空=跟随系统环境; "direct"=强制直连(国内站点推荐); 或填代理地址
+    retries: int = int(os.getenv("YTDLP_RETRIES", "4"))  # 下载失败重试次数
+    retry_sleep: int = int(os.getenv("YTDLP_RETRY_SLEEP", "3"))  # 重试间隔秒数
+
+
+@dataclass
 class TTSConfig:
     """语音合成配置"""
     voice: str = os.getenv("TTS_VOICE", "zh-CN-XiaoxiaoNeural")
@@ -71,6 +80,7 @@ class AppConfig:
     """应用总配置"""
     whisper: WhisperConfig = field(default_factory=WhisperConfig)
     translate: TranslateConfig = field(default_factory=TranslateConfig)
+    download: DownloadConfig = field(default_factory=DownloadConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
     subtitle: SubtitleConfig = field(default_factory=SubtitleConfig)
     server: ServerConfig = field(default_factory=ServerConfig)

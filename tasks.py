@@ -3,6 +3,7 @@
 """
 import os
 import glob
+import time
 import asyncio
 import subprocess
 
@@ -49,17 +50,40 @@ def find_downloaded_file(task_id: str) -> str:
     return files[0] if files else None
 
 
+# 部分站点 (如 Bilibili) 对无浏览器特征的请求返回 HTTP 412，需带上 UA 和 Referer
+YTDLP_HEADERS = [
+    "--user-agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "--referer", "https://www.bilibili.com/",
+]
+
+
 def download_video(task_id: str, url: str) -> str:
     """使用 yt-dlp 下载视频"""
     update_task(task_id, status="downloading", progress=5)
 
     output_template = os.path.join(DOWNLOADS_DIR, f"{task_id}_orig.%(ext)s")
-    subprocess.run(
-        ["yt-dlp", "-f", "bestvideo+bestaudio/best", "-o", output_template, url],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    argv = ["yt-dlp", *YTDLP_HEADERS,
+            "-f", "bestvideo+bestaudio/best", "-o", output_template]
+    if cfg.download.cookies_file:
+        argv += ["--cookies", cfg.download.cookies_file]
+    # 空=跟随环境代理; "direct"=传空 proxy 强制直连; 其他值=指定代理
+    if cfg.download.proxy == "direct":
+        argv += ["--proxy", ""]
+    elif cfg.download.proxy:
+        argv += ["--proxy", cfg.download.proxy]
+    argv.append(url)
+
+    # B 站等站点会对无 cookie 的请求间歇性返回 412，失败后自动重试
+    for attempt in range(1, cfg.download.retries + 1):
+        try:
+            subprocess.run(argv, check=True, capture_output=True, text=True)
+            break
+        except subprocess.CalledProcessError:
+            if attempt == cfg.download.retries:
+                raise
+            time.sleep(cfg.download.retry_sleep)
 
     downloaded = find_downloaded_file(task_id)
     if not downloaded:
